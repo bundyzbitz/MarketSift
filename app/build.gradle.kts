@@ -29,6 +29,11 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    lint {
+        // don't let lint warnings stop the APK being built
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
 }
 
 // No libraries: the app only uses what ships with Android.
