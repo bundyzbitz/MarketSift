@@ -39,8 +39,18 @@ data class Search(
     var sort: Int = 0,
     var titleOnly: Boolean = true,
     var hideUnknownLoc: Boolean = false,
+    var yearMin: String = "",
+    var yearMax: String = "",
 ) {
-    fun key(): String = listOf(q, must, any, not, min, max, radiusKm, useGps, place, fbRegion, cond.sorted(), days).joinToString("|").lowercase()
+    fun key(): String = listOf(q, must, any, not, min, max, radiusKm, useGps, place, fbRegion, cond.sorted(), days, yearMin, yearMax).joinToString("|").lowercase()
+
+    /** The year range as numbers (swapped if typed backwards), or null when not set. */
+    fun years(): Pair<Int, Int>? {
+        var a = yearMin.trim().toIntOrNull(); var b = yearMax.trim().toIntOrNull()
+        if (a == null && b == null) return null
+        if (a != null && b != null && a > b) { val t = a; a = b; b = t }
+        return (a ?: 1900) to (b ?: 2100)
+    }
 
     /** The page MarketSift loads in its background browser. */
     fun fbUrl(): String {
@@ -53,6 +63,7 @@ data class Search(
         if (cond.isNotEmpty()) p += "itemCondition=" + e(cond.sorted().joinToString(","))
         if (days.isNotEmpty()) p += "daysSinceListed=$days"
         if (radiusKm > 0) p += "radius=$radiusKm"
+        years()?.let { (a, b) -> if (a > 1900) p += "minYear=$a"; if (b < 2100) p += "maxYear=$b" }
         val region = fbRegion.trim().lowercase().replace(Regex("[^a-z0-9-]"), "").ifEmpty { "sydney" }
         return "https://www.facebook.com/marketplace/$region/search/?" + p.joinToString("&")
     }
@@ -62,6 +73,7 @@ data class Search(
         put("radiusKm", radiusKm); put("useGps", useGps); put("place", place); put("fbRegion", fbRegion)
         put("cond", JSONArray(cond.toList())); put("days", days); put("sort", sort)
         put("titleOnly", titleOnly); put("hideUnknownLoc", hideUnknownLoc)
+        put("yearMin", yearMin); put("yearMax", yearMax)
     }
 
     companion object {
@@ -71,7 +83,13 @@ data class Search(
             o.optString("place"), o.optString("fbRegion", "sydney"),
             o.optJSONArray("cond")?.let { a -> (0 until a.length()).map { a.getString(it) }.toMutableSet() } ?: mutableSetOf(),
             o.optString("days"), o.optInt("sort", 0), o.optBoolean("titleOnly", true), o.optBoolean("hideUnknownLoc", false),
+            o.optString("yearMin"), o.optString("yearMax"),
         )
+
+        private val YEAR = Regex("(?<![\\d.,$])(19[5-9]\\d|20[0-4]\\d)(?![\\d.,]|\\s?(?:km|mm|cc|kg|w)\\b)", RegexOption.IGNORE_CASE)
+
+        /** The model year in a listing title ("2008 BMW 3 Series" -> 2008), or null. */
+        fun yearOf(title: String): Int? = YEAR.find(title)?.value?.toIntOrNull()
     }
 }
 

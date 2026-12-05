@@ -65,6 +65,7 @@ class MainActivity : Activity(), Scraper.Callback {
 
     // search form widgets
     private lateinit var fQ: EditText; private lateinit var fMust: EditText; private lateinit var fAny: EditText; private lateinit var fNot: EditText
+    private lateinit var fYMin: EditText; private lateinit var fYMax: EditText
     private lateinit var fMin: EditText; private lateinit var fMax: EditText; private lateinit var fPlace: EditText; private lateinit var fRegion: EditText
     private lateinit var fGps: RadioButton; private lateinit var fSuburb: RadioButton
     private lateinit var fRadius: SeekBar; private lateinit var fRadiusLbl: TextView
@@ -167,6 +168,13 @@ class MainActivity : Activity(), Scraper.Callback {
         pr.addView(fMin, LinearLayout.LayoutParams(0, -2, 1f)); pr.addView(space(10)); pr.addView(fMax, LinearLayout.LayoutParams(0, -2, 1f))
         col.addView(pr)
 
+        col.addView(label("Year (optional, for vehicles)"))
+        col.addView(text("Reads the year from the listing title. Listings with no year in the title are hidden while this is set.", 13f, color = MUTE))
+        val yr = LinearLayout(this)
+        fYMin = edit("From, e.g. 2006", number = true); fYMax = edit("To, e.g. 2012", number = true)
+        yr.addView(fYMin, LinearLayout.LayoutParams(0, -2, 1f)); yr.addView(space(10)); yr.addView(fYMax, LinearLayout.LayoutParams(0, -2, 1f))
+        col.addView(yr, lp(top = 4))
+
         col.addView(label("Must also include"))
         col.addView(text("All of these. Put \"quotes\" round an exact phrase.", 13f, color = MUTE))
         fMust = edit("e.g. 18v \"brushless\""); col.addView(fMust, lp(top = 4))
@@ -226,7 +234,6 @@ class MainActivity : Activity(), Scraper.Callback {
         val foot = FrameLayout(this).apply { setPadding(dp(16), dp(10), dp(16), dp(24)); addView(rMore, FrameLayout.LayoutParams(-1, dp(48))) }
         rList.addFooterView(foot, null, false)
         rList.adapter = adapter
-        rList.setOnItemClickListener { _, _, pos, _ -> shown.getOrNull(pos)?.let { openListing(it) } }
         frame.addView(rList, FrameLayout.LayoutParams(-1, -1))
         rEmpty = text("", 15f, color = MUTE).apply { gravity = Gravity.CENTER; setPadding(dp(30), dp(60), dp(30), 0); visibility = View.GONE }
         frame.addView(rEmpty, FrameLayout.LayoutParams(-1, -2))
@@ -264,6 +271,13 @@ class MainActivity : Activity(), Scraper.Callback {
         val host = u.host ?: ""
         val external = !(s.startsWith("http://") || s.startsWith("https://")) || host == "m.me" || host.endsWith("messenger.com")
         if (!external) return false
+        // never bounce into the Facebook app: stay on the page (Messenger is the only app we hand off to)
+        val fbApp = s.startsWith("fb://") || s.startsWith("fb:") ||
+            (s.startsWith("intent:") && runCatching { Intent.parseUri(s, Intent.URI_INTENT_SCHEME).let { it.`package` == "com.facebook.katana" || it.scheme == "fb" } }.getOrDefault(false))
+        if (fbApp) {
+            if (s.startsWith("intent:")) runCatching { Intent.parseUri(s, Intent.URI_INTENT_SCHEME).getStringExtra("browser_fallback_url") }.getOrNull()?.let { detailWeb.loadUrl(it) }
+            return true
+        }
         try {
             val i = if (s.startsWith("intent:")) Intent.parseUri(s, Intent.URI_INTENT_SCHEME) else Intent(Intent.ACTION_VIEW, u)
             i.addCategory(Intent.CATEGORY_BROWSABLE)
@@ -283,6 +297,7 @@ class MainActivity : Activity(), Scraper.Callback {
         useGps = fGps.isChecked, place = fPlace.text.toString().trim(), fbRegion = fRegion.text.toString().trim().ifEmpty { "sydney" },
         cond = fCond.filterValues { it.isChecked }.keys.toMutableSet(), days = DAYS[fDays.selectedItemPosition].first,
         titleOnly = fTitleOnly.isChecked, hideUnknownLoc = fHideUnknown.isChecked,
+        yearMin = fYMin.text.toString().trim(), yearMax = fYMax.text.toString().trim(),
     )
 
     private fun fillForm(s: Search) {
@@ -294,6 +309,7 @@ class MainActivity : Activity(), Scraper.Callback {
         fCond.forEach { (k, cb) -> cb.isChecked = s.cond.contains(k) }
         fDays.setSelection(DAYS.indexOfFirst { it.first == s.days }.coerceAtLeast(0))
         fTitleOnly.isChecked = s.titleOnly; fHideUnknown.isChecked = s.hideUnknownLoc
+        fYMin.setText(s.yearMin); fYMax.setText(s.yearMax)
     }
 
     private fun radiusLabel() { val k = fRadius.progress * 5; fRadiusLbl.text = if (k == 0) "Distance: no limit" else "Distance: within $k km" }
@@ -305,7 +321,7 @@ class MainActivity : Activity(), Scraper.Callback {
         search = s
         prefs.edit().putString("last", s.toJson().toString()).apply()
         hideKeyboard()
-        raw = emptyList(); shown = emptyList(); adapter.notifyDataSetChanged()
+        raw = emptyList(); shown = emptyList(); photos.clear(); adapter.notifyDataSetChanged()
         seenBefore = prefs.getStringSet("seen:" + s.key(), null)?.toSet()
         rTitle.text = s.q; rSort.setSelection(s.sort); rEmpty.visibility = View.GONE; rMore.isEnabled = false
         show(1)
@@ -313,10 +329,17 @@ class MainActivity : Activity(), Scraper.Callback {
         if (s.radiusKm > 0) {
             rStatus.text = "Finding your location…"
             if (s.useGps) withLocationPermission { ok ->
-                if (!ok) { toast("No location permission: distance filter is off"); scraper.start(s.fbUrl()) }
-                else geo.myLocation { p -> origin = p; if (p == null) toast("Couldn't get your location: distance filter is off") else geo.placeName(p) { n -> originName = n; refilter() }; scraper.start(s.fbUrl()) }
-            } else geo.lookup(s.place) { p -> origin = p; originName = s.place; if (p == null) toast("Couldn't find \"${s.place}\": distance filter is off"); scraper.start(s.fbUrl()) }
-        } else scraper.start(s.fbUrl())
+                if (!ok) { toast("No location permission: distance filter is off"); go(s) }
+                else geo.myLocation { p -> origin = p; if (p == null) toast("Couldn't get your location: distance filter is off") else geo.placeName(p) { n -> originName = n; refilter() }; go(s) }
+            } else geo.lookup(s.place) { p -> origin = p; originName = s.place; if (p == null) toast("Couldn't find \"${s.place}\": distance filter is off"); go(s) }
+        } else go(s)
+    }
+
+    private fun go(s: Search) {
+        val o = origin
+        // a little wider than the filter, so listings whose suburb centre sits just outside aren't lost
+        val r = if (s.radiusKm > 0) (s.radiusKm * 1.25).toInt() + 5 else 0
+        scraper.start(s.fbUrl(), o?.get(0), o?.get(1), r)
     }
 
     private fun refilter() {
@@ -326,6 +349,7 @@ class MainActivity : Activity(), Scraper.Callback {
         val hi = s.max.toDoubleOrNull() ?: Double.POSITIVE_INFINITY
         val (minP, maxP) = if (lo > hi) hi to lo else lo to hi
         val o = origin
+        val yrs = s.years()
         var offTopic = 0; var tooFar = 0
         val out = ArrayList<Listing>()
         for (l in raw) {
@@ -333,6 +357,7 @@ class MainActivity : Activity(), Scraper.Callback {
             val text = if (s.titleOnly) l.title + " " + l.extra else l.title + " " + l.extra + " " + l.location
             if (!m.ok(text)) { offTopic++; continue }
             if (l.price != null && (l.price < minP || l.price > maxP)) { offTopic++; continue }
+            if (yrs != null) { val y = Search.yearOf(l.title); if (y == null || y < yrs.first || y > yrs.second) { offTopic++; continue } }
             if (o != null && s.radiusKm > 0) {
                 l.km = null
                 if (l.location.isNotEmpty()) {
@@ -381,11 +406,15 @@ class MainActivity : Activity(), Scraper.Callback {
     private fun openListing(l: Listing) {
         webIsLogin = false; webReturnTo = 1
         wTitle.text = listOf(l.priceText, l.title).filter { it.isNotEmpty() }.joinToString(" · ")
-        wAction.text = "Open in app"
+        wAction.text = "Share"
         wAction.setOnClickListener {
-            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(l.url))) } catch (e: ActivityNotFoundException) { toast("Facebook app not installed") }
+            val i = Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, listOf(l.title, l.priceText, l.url).filter { it.isNotEmpty() }.joinToString("\n"))
+            try { startActivity(Intent.createChooser(i, "Share listing")) } catch (e: ActivityNotFoundException) { toast("Nothing to share with") }
         }
-        detailWeb.settings.userAgentString = null // phone version of the page: its Message button opens Messenger
+        // desktop version of the page: it shows the listing and messages the seller in place,
+        // instead of bouncing you into the Facebook app
+        detailWeb.settings.userAgentString = DESKTOP_UA
         detailWeb.loadUrl(l.url)
         show(2)
     }
@@ -445,38 +474,89 @@ class MainActivity : Activity(), Scraper.Callback {
 
     // ================= results list =================
 
+    /** Every photo of each listing, once fetched (null = couldn't be read). */
+    private val photos = HashMap<String, List<String>?>()
+
+    override fun onPhotos(id: String, urls: List<String>?) {
+        photos[id] = urls
+        adapter.notifyDataSetChanged()
+    }
+
+    /** Two cards per row: big photo, a strip of 5 more photos, then price / title / place. */
     private inner class ResultsAdapter : BaseAdapter() {
-        override fun getCount() = shown.size
-        override fun getItem(p: Int) = shown[p]
+        override fun getCount() = (shown.size + 1) / 2
+        override fun getItem(p: Int) = p
         override fun getItemId(p: Int) = p.toLong()
         override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
-            val v = (cv as? LinearLayout) ?: makeRow()
-            val l = shown[p]
-            val img = v.getChildAt(0) as ImageView
-            val texts = v.getChildAt(1) as LinearLayout
-            (texts.getChildAt(0) as TextView).text = (if (l.isNew) "NEW  " else "") + l.priceText.ifEmpty { "No price" }
-            (texts.getChildAt(1) as TextView).text = l.title
-            (texts.getChildAt(2) as TextView).text = listOfNotNull(l.location.ifEmpty { null }, l.km?.let { "%.0f km".format(it) }, l.extra.ifEmpty { null }).joinToString(" · ")
-            Images.load(l.img, img)
-            return v
+            val row = (cv as? LinearLayout) ?: makeRow()
+            for (k in 0..1) {
+                val card = row.getChildAt(k * 2) as LinearLayout
+                val l = shown.getOrNull(p * 2 + k)
+                if (l == null) { card.visibility = View.INVISIBLE; card.setOnClickListener(null); continue }
+                card.visibility = View.VISIBLE
+                bind(card, l)
+            }
+            return row
         }
+
+        private fun bind(card: LinearLayout, l: Listing) {
+            card.setOnClickListener { openListing(l) }
+            val main = card.getChildAt(0) as ImageView
+            val strip = card.getChildAt(1) as LinearLayout
+            val t = card.getChildAt(2) as LinearLayout
+            Images.load(l.img, main)
+            val all = photos[l.id]
+            if (!photos.containsKey(l.id)) scraper.photos(l.id)
+            // photos 2-6 (the first is the big one); empty slots stay blank
+            val rest = all?.let { list -> list.filter { it != l.img }.let { if (it.size == list.size) list.drop(1) else it } } ?: emptyList()
+            for (i in 0 until 5) {
+                val iv = strip.getChildAt(i * 2) as ImageView
+                val u = rest.getOrNull(i)
+                if (u != null) { iv.alpha = 1f; Images.load(u, iv, small = true) } else { iv.tag = null; iv.setImageDrawable(null); iv.alpha = if (all == null) 1f else 0.35f }
+            }
+            val count = when {
+                all == null && photos.containsKey(l.id) -> "photos ?"
+                all == null -> "photos…"
+                all.size <= 1 -> "ONLY 1 PHOTO"
+                else -> "${all.size} photos"
+            }
+            (t.getChildAt(0) as TextView).text = (if (l.isNew) "NEW  " else "") + l.priceText.ifEmpty { "No price" }
+            (t.getChildAt(1) as TextView).text = l.title
+            (t.getChildAt(2) as TextView).text = listOfNotNull(l.location.ifEmpty { null }, l.km?.let { "%.0f km".format(it) }).joinToString(" · ")
+            val c = t.getChildAt(3) as TextView
+            c.text = listOfNotNull(count, l.extra.ifEmpty { null }).joinToString(" · ")
+            c.setTextColor(if (all != null && all.size <= 1) ACC else MUTE)
+        }
+
         private fun makeRow(): LinearLayout {
             val row = LinearLayout(this@MainActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8))
+                setPadding(dp(10), dp(6), dp(10), dp(6))
                 layoutParams = AbsListView.LayoutParams(-1, -2)
             }
-            val img = ImageView(this@MainActivity).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(LINE) }
-                clipToOutline = true
-            }
-            row.addView(img, LinearLayout.LayoutParams(dp(92), dp(92)))
-            val t = vcol(pad = 0).apply { setPadding(dp(14), 0, 0, 0) }
-            t.addView(text("", 18f, bold = true, color = INK))
-            t.addView(text("", 15f, color = INK).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
-            t.addView(text("", 13f, color = MUTE).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-            row.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(makeCard(), LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(space(10))
+            row.addView(makeCard(), LinearLayout.LayoutParams(0, -2, 1f))
             return row
+        }
+
+        private fun makeCard(): LinearLayout {
+            val card = vcol(pad = 0)
+            card.isClickable = true
+            card.background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(LINE), null, null)
+            card.addView(SquareImage(this@MainActivity, 10f * resources.displayMetrics.density), LinearLayout.LayoutParams(-1, -2))
+            val strip = LinearLayout(this@MainActivity).apply { setPadding(0, dp(3), 0, 0) }
+            for (i in 0 until 5) {
+                if (i > 0) strip.addView(space(3))
+                strip.addView(SquareImage(this@MainActivity, 3f * resources.displayMetrics.density), LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            card.addView(strip, LinearLayout.LayoutParams(-1, -2))
+            val t = vcol(pad = 0).apply { setPadding(dp(2), dp(6), dp(2), dp(8)) }
+            t.addView(text("", 17f, bold = true, color = INK))
+            t.addView(text("", 14f, color = INK).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+            t.addView(text("", 12f, color = MUTE).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            t.addView(text("", 12f, bold = true, color = MUTE).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            card.addView(t)
+            return card
         }
     }
 
@@ -485,7 +565,7 @@ class MainActivity : Activity(), Scraper.Callback {
         private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) { override fun sizeOf(k: String, b: Bitmap) = b.byteCount }
         private val exec = Executors.newFixedThreadPool(4)
         private val main = Handler(Looper.getMainLooper())
-        fun load(url: String, iv: ImageView) {
+        fun load(url: String, iv: ImageView, small: Boolean = false) {
             iv.tag = url
             if (url.isEmpty()) { iv.setImageDrawable(null); return }
             cache.get(url)?.let { iv.setImageBitmap(it); return }
@@ -494,9 +574,10 @@ class MainActivity : Activity(), Scraper.Callback {
                 val b = try {
                     val c = URL(url).openConnection() as HttpURLConnection
                     c.connectTimeout = 10000; c.readTimeout = 15000; c.setRequestProperty("User-Agent", DESKTOP_UA)
-                    c.inputStream.use { s -> BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = 2 }) }
+                    c.inputStream.use { s -> BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = if (small) 4 else 2 }) }
                 } catch (e: Exception) { null }
                 if (b != null) { cache.put(url, b); main.post { if (iv.tag == url) iv.setImageBitmap(b) } }
+                else main.post { if (iv.tag == url) iv.tag = null }
             }
         }
     }
@@ -546,4 +627,14 @@ class MainActivity : Activity(), Scraper.Callback {
     }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun hideKeyboard() { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(window.decorView.windowToken, 0) }
+}
+
+/** An image that is always as tall as it is wide, with rounded corners and a grey placeholder. */
+class SquareImage(ctx: Context, radius: Float) : ImageView(ctx) {
+    init {
+        scaleType = ScaleType.CENTER_CROP
+        background = GradientDrawable().apply { cornerRadius = radius; setColor(Color.parseColor("#E4E0D8")) }
+        clipToOutline = true
+    }
+    override fun onMeasure(w: Int, h: Int) { super.onMeasure(w, w); setMeasuredDimension(measuredWidth, measuredWidth) }
 }
